@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -284,6 +285,37 @@ test('upload paths are checked before anything reaches the browser', async () =>
     ext.ws.close();
   } finally {
     await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the skill ships with the server: MCP resource, prompt, instructions and --install-skill', async () => {
+  const port = await freePort();
+  const client = await startClient(port, 'claude-code');
+  try {
+    assert.match(client.getInstructions(), /claude-connector:\/\/skill/);
+    const { resources } = await client.listResources();
+    assert.deepEqual(resources.map((r) => r.uri), ['claude-connector://skill']);
+    const res = await client.readResource({ uri: 'claude-connector://skill' });
+    assert.match(res.contents[0].text, /^---\nname: claude-connector\n/);
+    assert.match(res.contents[0].text, /## Debugging a web app/);
+    const { prompts } = await client.listPrompts();
+    assert.deepEqual(prompts.map((p) => p.name), ['browser_guide']);
+    const prompt = await client.getPrompt({ name: 'browser_guide' });
+    const promptText = prompt.messages[0].content.text;
+    assert.match(promptText, /^Follow this guide/);
+    assert.doesNotMatch(promptText, /^---/m, 'front matter is stripped');
+  } finally {
+    await client.close();
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cec-skill-'));
+  try {
+    const out = execFileSync(process.execPath, [SERVER, '--install-skill', dir], { encoding: 'utf8' });
+    assert.match(out, /Saved the Claude Connector skill to/);
+    assert.match(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8'), /name: claude-connector/);
+    assert.match(execFileSync(process.execPath, [SERVER, '--print-skill'], { encoding: 'utf8' }), /## All tools/);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

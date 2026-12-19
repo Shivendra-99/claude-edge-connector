@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.1 (server only, unreleased)
+
+- The skill now ships inside the npm package, so every AI app can get it:
+  - the MCP instructions give the key rules and point to the full guide;
+  - the guide is an MCP resource (`claude-connector://skill`) and prompt (`browser_guide`);
+  - `--install-skill [dir]` saves it as a skill file (default `~/.claude/skills/claude-connector/`, for Claude Code);
+  - `--print-skill` prints it, to paste into any AI app's instructions.
+
+## 0.2.0 (server on npm 2026-12-19; extension pending store review)
 
 Extension 0.2.0 and server 0.2.0.
 
