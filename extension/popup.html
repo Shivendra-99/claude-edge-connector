@@ -40,11 +40,14 @@
     <label class="check"><input type="checkbox" id="allowOpen"> Let AI open new tabs</label>
     <label class="check"><input type="checkbox" id="groupTabs"> Put AI tabs in a tab group named after the AI app</label>
     <label class="check"><input type="checkbox" id="showOverlay"> Show the AI's cursor and glow on the page</label>
+    <label class="check"><input type="checkbox" id="allowJs">
+      <span>Let AI run JavaScript on pages
+        <span class="hint">Lets it read and change pages with code. Only turn on if you trust your AI app.</span></span></label>
     <label for="blocked">Never allow on these sites
       <span class="hint">One domain per line, e.g. mybank.com</span>
     </label>
     <textarea id="blocked" rows="3" spellcheck="false"></textarea>
-    <label for="port">Port <span class="hint">Must match EDGE_CONNECTOR_PORT on the server</span></label>
+    <label for="port">Port <span class="hint">Must match the server's port (Edge 18765, Chrome 18766 by default)</span></label>
     <input id="port" type="number" min="1024" max="65535">
     <div class="row">
       <button id="save">Save</button>

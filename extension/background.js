@@ -6,13 +6,21 @@
 
 import * as actions from './cdp-actions.js';
 import * as overlay from './overlay.js';
+import {
+  TabMonitor, PAGE_TYPES, bodyText, formatConsole, formatConsoleArgs, formatNetworkList, formatRequestDetail,
+} from './monitor.js';
 
 // idleSeconds: release the debugger this long after the AI's last action on a tab,
 // so Edge's "started debugging this browser" bar only shows while the AI is working.
 // showOverlay: glow + cursor + "<AI app> is working" pill on the page while working.
 // groupTabs: put tabs the AI can use into an orange tab group named after the AI app.
+// allowJavaScript: let the AI run its own JavaScript in pages (browser_evaluate). Off by default.
+// Edge and Chrome default to different ports so both can run at once, each with its
+// own MCP server (`claude-edge-connector --browser chrome` listens on 18766).
+const IS_EDGE = /Edg\//.test(navigator.userAgent);
 const DEFAULTS = {
-  port: 18765, allowOpenTabs: true, blockedSites: [], idleSeconds: 30, showOverlay: true, groupTabs: true,
+  port: IS_EDGE ? 18765 : 18766, allowOpenTabs: true, blockedSites: [], idleSeconds: 30, showOverlay: true, groupTabs: true,
+  allowJavaScript: false,
 };
 const UNKNOWN_AI = 'AI'; // shown until we know which AI app is using a tab
 const SNAPSHOT_CHARS = 20000;
@@ -27,6 +35,9 @@ const tabClient = new Map(); // tab id -> name of the AI app that last acted in 
 const groupedByUs = new Set(); // tab ids we moved into our AI tab group
 let ourGroups = {}; // window id -> id of our AI tab group
 let lastTabId = null;
+const monitors = new Map(); // tab id -> TabMonitor (console + network record)
+const eventSubs = new Map(); // tab id -> Set of { method, fn } waiting for a CDP event
+const actionStart = new Map(); // tab id -> when the current action began
 
 let ws = null;
 let connected = false;
@@ -80,7 +91,9 @@ function browserName() {
   const edge = ua.match(/Edg\/([\d.]+)/);
   if (edge) return `Microsoft Edge ${edge[1]}`;
   const chrome = ua.match(/Chrome\/([\d.]+)/);
-  return chrome ? `Chromium ${chrome[1]}` : 'Unknown browser';
+  if (!chrome) return 'Unknown browser';
+  const isGoogleChrome = navigator.userAgentData?.brands?.some((b) => b.brand === 'Google Chrome');
+  return `${isGoogleChrome ? 'Google Chrome' : 'Chromium'} ${chrome[1]}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,7 +173,7 @@ async function onServerMessage(raw) {
 
 const NO_TABS =
   'No tabs are shared with Claude Connector yet. Open one with browser_open_tab, or ask the user to click the ' +
-  'Claude Connector icon in Edge and choose "Let AI use this tab".';
+  `Claude Connector icon in ${IS_EDGE ? 'Edge' : 'Chrome'} and choose "Let AI use this tab".`;
 
 function hostOf(url) {
   try {
@@ -173,7 +186,7 @@ function hostOf(url) {
 function checkAllowed(url) {
   if (!url) return;
   if (/^(edge|chrome|about|devtools|chrome-extension|extension|view-source):/i.test(url) && url !== 'about:blank') {
-    throw new Error('Browser-internal pages (like edge://settings) and extension pages cannot be controlled.');
+    throw new Error(`Browser-internal pages (like ${IS_EDGE ? 'edge' : 'chrome'}://settings) and extension pages cannot be controlled.`);
   }
   const host = hostOf(url);
   const hit = settings.blockedSites.find((d) => host === d || host.endsWith(`.${d}`));
@@ -225,10 +238,97 @@ async function ensureAttached(tabId) {
     if (!/already attached/i.test(m)) throw new Error(`Could not control this tab: ${m}`);
   }
   attached.add(tabId);
+  monitorFor(tabId).attached();
   broadcastState();
   updateGroupTitles();
   // Lets the page behave as focused even when it is a background tab.
   await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  // Record requests while we are attached (browser_network_requests, network-idle waits).
+  // The Runtime domain, which pages can notice, is only enabled when the AI asks for the console.
+  await chrome.debugger
+    .sendCommand({ tabId }, 'Network.enable', { maxPostDataSize: 16384, maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 2_000_000 })
+    .catch(() => {});
+}
+
+function monitorFor(tabId) {
+  let m = monitors.get(tabId);
+  if (!m) monitors.set(tabId, (m = new TabMonitor()));
+  return m;
+}
+
+function forgetTab(tabId) {
+  monitors.delete(tabId);
+  eventSubs.delete(tabId);
+  actionStart.delete(tabId);
+}
+
+/** Subscribe to CDP events from one tab: `on(method, fn)` returns an unsubscribe function. */
+function tabEvents(tabId) {
+  return {
+    on(method, fn) {
+      let subs = eventSubs.get(tabId);
+      if (!subs) eventSubs.set(tabId, (subs = new Set()));
+      const sub = { method, fn };
+      subs.add(sub);
+      return () => subs.delete(sub);
+    },
+  };
+}
+
+/** Keep the body of a failed request so the AI can see why it failed, even after the page moves on. */
+async function loadBody(tabId, entry) {
+  if (!attached.has(tabId)) return;
+  try {
+    const res = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId: entry.requestId });
+    entry.body = bodyText(res, entry.mimeType);
+  } catch {
+    entry.bodyNote = 'not available (the page did not keep it)';
+  }
+}
+
+const needsPreview = (a) => a?.type === 'object' && a.objectId && !a.preview && !['null', 'node', 'error'].includes(a.subtype);
+
+/** Fill in object arguments that came without a preview (messages Chrome replayed). */
+async function previewArgs(tabId, message, args) {
+  for (const a of args) {
+    if (!needsPreview(a)) continue;
+    try {
+      const r = await chrome.debugger.sendCommand({ tabId }, 'Runtime.callFunctionOn', {
+        objectId: a.objectId, functionDeclaration: actions.consolePreviewInPage.toString(), returnByValue: true,
+      });
+      if (typeof r.result?.value === 'string') a.description = r.result.value;
+    } catch {}
+  }
+  message.text = formatConsoleArgs(args);
+}
+
+/** Turn on the console record for this attach. Chrome replays the current page's earlier messages. */
+async function enableConsole(tabId, send) {
+  const mon = monitorFor(tabId);
+  mon.wantConsole = true;
+  if (mon.consoleActive) return;
+  mon.resetConsole();
+  await send('Runtime.enable', {}).catch(() => {});
+  await send('Log.enable', {}).catch(() => {});
+  mon.consoleActive = true;
+  await new Promise((r) => setTimeout(r, 150)); // let the replayed messages arrive
+}
+
+/** Wait (briefly) for object previews still being fetched. */
+async function previewsDone(mon) {
+  if (!mon.pending.size) return;
+  await Promise.race([Promise.allSettled([...mon.pending]), new Promise((r) => setTimeout(r, 1000))]);
+}
+
+/** After an action, give requests it started (XHR, fetch, a new page) a moment to finish. */
+async function settleNetwork(tabId, maxMs = 1500) {
+  const mon = monitors.get(tabId);
+  if (!mon) return;
+  const since = actionStart.get(tabId) || Date.now();
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline && !mon.isQuiet({ quietMs: 200, since, types: PAGE_TYPES })) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 async function releaseTab(tabId) {
@@ -236,6 +336,7 @@ async function releaseTab(tabId) {
   idleTimers.delete(tabId);
   if (!attached.has(tabId)) return;
   attached.delete(tabId);
+  monitors.get(tabId)?.detached();
   // Take the glow/cursor off the page while we can still reach it.
   await overlay.removeOverlay((method, params) => chrome.debugger.sendCommand({ tabId }, method, params));
   await chrome.debugger.detach({ tabId }).catch(() => {});
@@ -352,6 +453,7 @@ function sender(tabId) {
     } catch (e) {
       if (/not attached/i.test(e?.message || '')) {
         attached.delete(tabId);
+        monitors.get(tabId)?.detached();
         await ensureAttached(tabId);
         return chrome.debugger.sendCommand({ tabId }, method, params);
       }
@@ -367,6 +469,7 @@ function sender(tabId) {
 async function useAttached(tab, fn, client) {
   setTabClient(tab.id, client);
   markBusy(tab.id);
+  actionStart.set(tab.id, Date.now());
   let keepAlive = null;
   try {
     await ensureAttached(tab.id);
@@ -396,8 +499,64 @@ async function finish(tabId, send, message, withSnapshot) {
     return out;
   }
   await refreshOverlay(tabId, send, 'ping'); // the action may have loaded a new page
-  if (withSnapshot) out.snapshot = (await actions.snapshot(send, { maxChars: SNAPSHOT_CHARS })).text;
+  if (withSnapshot) {
+    await settleNetwork(tabId);
+    out.snapshot = (await actions.snapshot(send, { maxChars: SNAPSHOT_CHARS })).text;
+  }
   return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const JS_OFF =
+  'Running JavaScript is turned off. The user can allow it in the Claude Connector popup: Settings → ' +
+  '"Let AI run JavaScript on pages". Until then, use the other browser_* tools.';
+
+/** browser_wait: conditions (text, text gone, URL, network idle), or a plain pause. */
+async function waitInTab(tabId, send, p) {
+  const hasCondition = p.text != null || p.textGone != null || p.urlContains != null || !!p.networkIdle;
+  if (!hasCondition) {
+    const ms = Math.min(Math.max(p.seconds ?? 5, 0), 60) * 1000;
+    await sleep(ms);
+    return `Waited ${ms / 1000}s.`;
+  }
+  const timeoutMs = Math.min(Math.max(p.seconds ?? 10, 0), 60) * 1000;
+  const mon = monitors.get(tabId);
+  return actions.waitForConditions(send, {
+    text: p.text,
+    textGone: p.textGone,
+    urlContains: p.urlContains,
+    isNetworkQuiet: p.networkIdle ? () => !mon || mon.isQuiet({ quietMs: 500 }) : undefined,
+    timeoutMs,
+  });
+}
+
+/** One step of browser_batch. */
+function runStep(tab, send, step) {
+  const onPoint = cursorHook(tab.id, send);
+  switch (step.action) {
+    case 'click':
+      return actions.click(send, { ref: step.ref, button: step.button || 'left', doubleClick: !!step.doubleClick, onPoint });
+    case 'type':
+      return actions.type(send, { ref: step.ref, text: step.text ?? '', clear: step.clear ?? true, submit: !!step.submit, onPoint });
+    case 'select_option':
+      return actions.selectOption(send, { ref: step.ref, option: step.option });
+    case 'press_key':
+      return actions.pressKey(send, { key: step.key });
+    case 'scroll':
+      return actions.scroll(send, { direction: step.direction, amount: step.amount, ref: step.ref });
+    case 'hover':
+      return actions.hover(send, { ref: step.ref, onPoint });
+    case 'wait':
+      return waitInTab(tab.id, send, step);
+    case 'navigate':
+      if (!['back', 'forward', 'reload'].includes(String(step.url).trim().toLowerCase())) {
+        checkAllowed(actions.normalizeUrl(step.url));
+      }
+      return actions.navigate(send, { url: step.url });
+    default:
+      throw new Error(`Unknown batch action "${step.action}".`);
+  }
 }
 
 function withTimeout(promise, ms, label) {
@@ -494,16 +653,21 @@ const handlers = {
   screenshot: (params) =>
     useTab(params, async ({ tab, send }) => {
       let shot;
+      const opts = { fullPage: !!params.fullPage, ref: params.ref };
+      const limit = opts.fullPage ? 20000 : 8000;
       // The AI should see the page, not our glow and cursor.
       await overlay.hideOverlay(send);
       try {
-        shot = await withTimeout(actions.screenshot(send, {}), 8000, 'Screenshot');
-      } catch {
-        // Background tabs may not paint; bring the tab forward and retry once.
-        await chrome.tabs.update(tab.id, { active: true });
-        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-        await new Promise((r) => setTimeout(r, 300));
-        shot = await withTimeout(actions.screenshot(send, {}), 8000, 'Screenshot');
+        try {
+          shot = await withTimeout(actions.screenshot(send, opts), limit, 'Screenshot');
+        } catch (e) {
+          if (!/timed out/.test(e.message)) throw e;
+          // Background tabs may not paint; bring the tab forward and retry once.
+          await chrome.tabs.update(tab.id, { active: true });
+          await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 300));
+          shot = await withTimeout(actions.screenshot(send, opts), limit, 'Screenshot');
+        }
       } finally {
         await overlay.unhideOverlay(send);
       }
@@ -519,15 +683,106 @@ const handlers = {
 
   wait: (params) =>
     useTab(params, async ({ tab, send }) => {
-      const timeoutMs = Math.min(Math.max(params.seconds ?? 5, 0), 60) * 1000;
-      let message;
-      if (params.text) {
-        message = await actions.waitFor(send, { text: params.text, timeoutMs });
-      } else {
-        await new Promise((r) => setTimeout(r, timeoutMs));
-        message = `Waited ${timeoutMs / 1000}s.`;
-      }
+      const message = await waitInTab(tab.id, send, params);
       return finish(tab.id, send, message, params.snapshot ?? false);
+    }),
+
+  hover: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      const message = await actions.hover(send, { ref: params.ref, onPoint: cursorHook(tab.id, send) });
+      return finish(tab.id, send, message, params.snapshot ?? true);
+    }),
+
+  drag: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      const message = await actions.drag(send, {
+        fromRef: params.fromRef, toRef: params.toRef, onPoint: cursorHook(tab.id, send), events: tabEvents(tab.id),
+      });
+      return finish(tab.id, send, message, params.snapshot ?? true);
+    }),
+
+  upload_file: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      if (!Array.isArray(params.paths) || !params.paths.length) throw new Error('paths is empty.');
+      const message = await actions.setInputFiles(send, {
+        ref: params.ref, files: params.paths, events: tabEvents(tab.id), onPoint: cursorHook(tab.id, send),
+      });
+      return finish(tab.id, send, message, params.snapshot ?? true);
+    }),
+
+  evaluate: async (params) => {
+    if (!settings.allowJavaScript) throw new Error(JS_OFF);
+    return useTab(params, async ({ tab, send }) => {
+      const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 10, 1), 60) * 1000;
+      const result = await withTimeout(
+        actions.runScript(send, { code: params.code, maxChars: params.maxChars || 10000, timeoutMs }),
+        timeoutMs + 2000,
+        'The script',
+      );
+      const out = await finish(tab.id, send, 'Ran the script.', false);
+      return { ...out, result };
+    });
+  },
+
+  console_messages: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      await enableConsole(tab.id, send);
+      const mon = monitorFor(tab.id);
+      await previewsDone(mon);
+      const level = params.level || 'info';
+      const res = mon.readConsole({ level, pattern: params.pattern, limit: params.limit || 100 });
+      const text = formatConsole(mon, res, level);
+      if (params.clear) mon.clearConsole();
+      const info = await actions.pageInfo(send).catch(() => ({}));
+      return { tabId: tab.id, title: info.title, url: info.url, text };
+    }),
+
+  network_requests: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      const mon = monitorFor(tab.id);
+      const info = await actions.pageInfo(send).catch(() => ({}));
+      if (params.requestId != null) {
+        const e = mon.findRequest(params.requestId);
+        if (!e) throw new Error(`No request #${params.requestId} in the record. List requests again; old ones are dropped after 500.`);
+        if (e.body == null && e.state === 'done' && e.session === mon.session) await loadBody(tab.id, e);
+        if (e.body == null && !e.bodyNote) {
+          e.bodyNote = e.state === 'failed'
+            ? 'none (the request failed)'
+            : 'not kept. Chrome only keeps bodies while the AI is attached to the tab; repeat the request and ask for it straight away.';
+        }
+        return { tabId: tab.id, title: info.title, url: info.url, text: formatRequestDetail(e) };
+      }
+      const res = mon.readNetwork({
+        urlPattern: params.urlPattern, onlyErrors: !!params.onlyErrors, types: params.types, limit: params.limit || 50,
+      });
+      const text = formatNetworkList(mon, res);
+      if (params.clear) mon.clearNetwork();
+      return { tabId: tab.id, title: info.title, url: info.url, text };
+    }),
+
+  batch: (params) =>
+    useTab(params, async ({ tab, send }) => {
+      const steps = params.actions || [];
+      if (!steps.length) throw new Error('actions is empty.');
+      const stopOnError = params.stopOnError ?? true;
+      const lines = [];
+      let failed = 0;
+      for (let i = 0; i < steps.length; i++) {
+        try {
+          lines.push(`${i + 1}. ${await runStep(tab, send, steps[i])}`);
+          const now = await actions.pageInfo(send).catch(() => ({}));
+          checkAllowed(now.url); // a step may have led to a blocked site
+        } catch (e) {
+          failed++;
+          lines.push(`${i + 1}. FAILED (${steps[i].action}): ${e.message}`);
+          if (stopOnError || /blocked Claude Connector/.test(e.message)) {
+            if (i + 1 < steps.length) lines.push(`Stopped. Steps ${i + 2}–${steps.length} were not run.`);
+            break;
+          }
+        }
+      }
+      const head = failed ? `Batch finished with ${failed} failed step${failed > 1 ? 's' : ''}:` : `Ran ${steps.length} steps:`;
+      return finish(tab.id, send, [head, ...lines].join('\n'), params.snapshot ?? true);
     }),
 
   async close_tab(params) {
@@ -549,6 +804,7 @@ async function setShared(tabId, on) {
   } else {
     shared.delete(tabId);
     await releaseTab(tabId);
+    forgetTab(tabId);
     await ungroupTab(tabId);
     lastCursor.delete(tabId);
     tabClient.delete(tabId);
@@ -641,6 +897,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   attached.delete(tabId);
+  forgetTab(tabId);
   busy.delete(tabId);
   lastCursor.delete(tabId);
   tabClient.delete(tabId);
@@ -661,6 +918,7 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId == null) return;
   attached.delete(source.tabId);
+  monitors.get(source.tabId)?.detached();
   // The user pressed "Cancel" on Edge's "started debugging this browser" bar:
   // treat that as "stop everything".
   if (reason === 'canceled_by_user') {
@@ -670,7 +928,27 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 // The "Stop" button in the on-page pill calls this page binding (overlay.js).
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (method === 'Runtime.bindingCalled' && params?.name === overlay.STOP_BINDING && source.tabId != null) {
-    ready.then(() => setShared(source.tabId, false));
+  const tabId = source.tabId;
+  if (tabId == null) return;
+  if (method === 'Runtime.bindingCalled' && params?.name === overlay.STOP_BINDING) {
+    ready.then(() => setShared(tabId, false));
+    return;
+  }
+  const mon = monitors.get(tabId);
+  const failedResponse = mon?.onEvent(method, params);
+  if (failedResponse) loadBody(tabId, failedResponse);
+  if (mon && method === 'Runtime.consoleAPICalled') {
+    const message = mon.messages.at(-1);
+    if (message && params.args?.some(needsPreview)) {
+      const p = previewArgs(tabId, message, params.args).finally(() => mon.pending.delete(p));
+      mon.pending.add(p);
+    }
+  }
+  for (const sub of eventSubs.get(tabId) || []) {
+    if (sub.method === method) {
+      try {
+        sub.fn(params);
+      } catch {}
+    }
   }
 });

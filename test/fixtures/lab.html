@@ -1,0 +1,114 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Connector lab</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; }
+    .zone { display: inline-block; width: 180px; height: 70px; border: 2px dashed #999; margin: 8px; vertical-align: top; }
+    .card { width: 120px; padding: 8px; background: #fde68a; cursor: grab; }
+    #knob { width: 120px; padding: 8px; background: #bfdbfe; cursor: grab; user-select: none; }
+    #tip { display: none; background: #333; color: #fff; padding: 4px; }
+    .tall { height: 2600px; background: linear-gradient(#fff, #def); }
+  </style>
+</head>
+<body>
+  <h1>Lab</h1>
+
+  <button id="throw">Throw an error</button>
+  <button id="api">Call the API</button>
+  <button id="slow">Slow fetch</button>
+  <button id="job">Start job</button>
+  <button id="step">Go to step 2</button>
+  <p id="out">Idle</p>
+
+  <button id="hoverme">Hover for help</button>
+  <div id="tip">Tooltip: shipping is free</div>
+
+  <div>
+    <div class="zone" id="todo"><div class="card" id="cardA" draggable="true">Card A</div></div>
+    <div class="zone" id="done" aria-label="Done column" tabindex="0">Done column</div>
+  </div>
+  <div>
+    <div id="knob" tabindex="0">Mouse handle</div>
+    <div class="zone" id="mouseTarget" tabindex="0">Mouse target</div>
+  </div>
+
+  <label for="resume">Resume</label>
+  <input type="file" id="resume" multiple>
+  <div><div><div><div><button id="pick">Choose photo</button></div></div></div></div>
+  <p id="files">No files</p>
+
+  <div class="tall"></div>
+  <p>End of lab</p>
+  <div id="far"><input type="file" id="photo" style="display:none"></div>
+
+  <script>
+    const out = (t) => { document.getElementById('out').textContent = t; };
+    console.log('lab loaded', { a: 1, list: [1, 2] });
+    console.warn('careful: %s is deprecated', 'oldApi');
+    console.error('boom on load');
+    console.debug('debug detail');
+
+    document.getElementById('throw').onclick = () => {
+      setTimeout(() => { throw new TypeError('cart is undefined'); }, 0);
+      out('Threw');
+    };
+    document.getElementById('api').onclick = async () => {
+      const res = await fetch('/api/fail?session=s3cr3t&page=2', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer abc.def', 'x-trace': 't-1' },
+        body: JSON.stringify({ user: 'shiv', password: 'hunter2', qty: 2 }),
+      });
+      out(`API said ${res.status}`);
+    };
+    document.getElementById('slow').onclick = async () => {
+      out('Fetching');
+      await fetch('/api/slow');
+      out('Slow done');
+    };
+    document.getElementById('job').onclick = () => {
+      out('Loading…');
+      setTimeout(() => out('Job finished'), 800);
+    };
+    document.getElementById('step').onclick = () => {
+      setTimeout(() => history.pushState({}, '', '#step2'), 600);
+    };
+
+    const tip = document.getElementById('tip');
+    const hm = document.getElementById('hoverme');
+    hm.addEventListener('mouseenter', () => { tip.style.display = 'block'; });
+    hm.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+
+    // HTML5 drag and drop
+    document.getElementById('cardA').addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'cardA'));
+    const done = document.getElementById('done');
+    done.addEventListener('dragover', (e) => e.preventDefault());
+    done.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const id = e.dataTransfer.getData('text/plain');
+      done.append(document.getElementById(id));
+      out(`Dropped ${id} in Done`);
+    });
+
+    // Mouse-driven drag
+    let dragging = false;
+    document.getElementById('knob').addEventListener('mousedown', () => { dragging = true; });
+    document.addEventListener('mouseup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const t = document.elementFromPoint(e.clientX, e.clientY);
+      out(t && t.id === 'mouseTarget' ? 'Mouse drop OK' : `Mouse drop missed (${t && t.id})`);
+    });
+
+    // File inputs
+    const showFiles = (e) => {
+      document.getElementById('files').textContent =
+        `${e.target.id}: ` + [...e.target.files].map((f) => `${f.name} (${f.size} bytes)`).join(', ');
+    };
+    document.getElementById('resume').addEventListener('change', showFiles);
+    document.getElementById('photo').addEventListener('change', showFiles);
+    document.getElementById('pick').onclick = () => document.getElementById('photo').click();
+  </script>
+</body>
+</html>

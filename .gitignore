@@ -2,3 +2,7 @@ node_modules/
 dist/
 *.log
 .DS_Store
+
+# Extension signing key and packed builds from "Pack extension": never commit the key
+*.pem
+*.crx

@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import * as actions from '../extension/cdp-actions.js';
-import { startStaticServer } from './helpers.mjs';
+import { startStaticServer, BROWSER_OPTS } from './helpers.mjs';
 
 let browser, page, send, site;
 
@@ -17,7 +17,7 @@ const resultText = () => page.textContent('#result');
 
 before(async () => {
   site = await startStaticServer();
-  browser = await chromium.launch();
+  browser = await chromium.launch(BROWSER_OPTS);
   page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
   const cdp = await page.context().newCDPSession(page);
   send = (method, params) => cdp.send(method, params);

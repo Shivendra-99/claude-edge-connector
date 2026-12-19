@@ -237,8 +237,10 @@ function snapshotInPage(opts) {
       const tabindex = el.getAttribute('tabindex');
       heuristic =
         el.hasAttribute('onclick') ||
+        el.getAttribute('draggable') === 'true' ||
         (tabindex !== null && tabindex !== '-1' && tag !== 'html' && tag !== 'body') ||
-        (style.cursor === 'pointer' && parentCursor !== 'pointer');
+        (style.cursor === 'pointer' && parentCursor !== 'pointer') ||
+        ((style.cursor === 'grab' || style.cursor === 'move') && parentCursor !== style.cursor);
     }
 
     if ((nativeInteractive || heuristic) && shown && (hasBox || tag === 'input')) {
@@ -246,7 +248,8 @@ function snapshotInPage(opts) {
       el.setAttribute(REF, String(ref));
       const name = clean(nameOf(el, tag), 80);
       const st = stateOf(el, tag, role);
-      const label = role || (heuristic ? 'clickable' : tag);
+      const draggable = el.getAttribute('draggable') === 'true' || style.cursor === 'grab' || style.cursor === 'move';
+      const label = role || (heuristic ? (draggable ? 'draggable' : 'clickable') : tag);
       if (!push(`[${ref}] ${label} "${name}"${st ? ' ' + st : ''}`)) return;
       // Native controls are leaves; heuristic containers may hold real controls.
       if (!heuristic) return;
@@ -363,21 +366,25 @@ function locateInPage(arg) {
     return { desc: describe(el) };
   }
 
-  // mode === 'point': where to click
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  // mode === 'point': where to click (and the element's box, in viewport pixels)
+  if (!arg.noScroll) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
   if (r.width === 0 || r.height === 0) {
     return { zeroSize: true, desc: describe(el) };
   }
-  let x = r.left + r.width / 2;
-  let y = r.top + r.height / 2;
+  let ox = 0;
+  let oy = 0;
   let win = el.ownerDocument.defaultView;
   while (win && win.frameElement) {
     const fr = win.frameElement.getBoundingClientRect();
-    x += fr.left + win.frameElement.clientLeft;
-    y += fr.top + win.frameElement.clientTop;
+    ox += fr.left + win.frameElement.clientLeft;
+    oy += fr.top + win.frameElement.clientTop;
     win = win.parent;
   }
+  const x = r.left + r.width / 2 + ox;
+  const y = r.top + r.height / 2 + oy;
+  const box = { left: r.left + ox, top: r.top + oy, width: r.width, height: r.height };
+  const inView = x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight;
   let covered = null;
   if (el.ownerDocument === document) {
     let hit = el.getRootNode().elementFromPoint
@@ -385,7 +392,7 @@ function locateInPage(arg) {
       : document.elementFromPoint(x, y);
     if (hit && hit.tagName !== 'CEC-OVERLAY' && hit !== el && !el.contains(hit) && !hit.contains(el)) covered = describe(hit);
   }
-  return { x, y, covered, desc: describe(el) };
+  return { x, y, box, inView, covered, desc: describe(el) };
 }
 
 function jsClickInPage(arg) {
@@ -566,18 +573,55 @@ export async function scroll(send, { direction = 'down', amount, ref } = {}) {
 // Reading the page
 // ---------------------------------------------------------------------------
 
-export async function screenshot(send, { maxWidth = 1280, quality = 70 } = {}) {
+// Long images get shrunk so hard by AI apps that text stops being readable.
+const MAX_SHOT_HEIGHT = 8000;
+
+/**
+ * Screenshot the viewport, the whole page (`fullPage`) or one element (`ref`).
+ * Returns { data, mimeType, width, height, note? }.
+ */
+export async function screenshot(send, { maxWidth = 1280, quality = 70, fullPage = false, ref } = {}) {
   const m = await send('Page.getLayoutMetrics', {});
   const vv = m.cssVisualViewport || m.visualViewport;
-  const width = vv.clientWidth;
-  const height = vv.clientHeight;
-  const scale = width > maxWidth ? maxWidth / width : 1;
+  let clip;
+  let note = '';
+  let beyond = false;
+  if (ref != null) {
+    const pt = await evaluate(send, locateInPage, { ref, mode: 'point' });
+    if (pt.zeroSize) throw new Error(`${pt.desc} has no visible box to screenshot.`);
+    const m2 = await send('Page.getLayoutMetrics', {}); // scrolling into view moved the viewport
+    const v2 = m2.cssVisualViewport || m2.visualViewport;
+    clip = { x: v2.pageX + Math.max(0, pt.box.left), y: v2.pageY + Math.max(0, pt.box.top), width: pt.box.width, height: pt.box.height };
+    clip.width = Math.max(1, Math.min(clip.width, v2.clientWidth - Math.max(0, pt.box.left)));
+    clip.height = Math.max(1, Math.min(clip.height, v2.clientHeight - Math.max(0, pt.box.top)));
+    note = `element ${pt.desc}`;
+  } else if (fullPage) {
+    const cs = m.cssContentSize || m.contentSize;
+    const width = Math.max(vv.clientWidth, Math.ceil(cs.width));
+    let height = Math.ceil(cs.height);
+    const fullHeight = height;
+    const scale0 = width > maxWidth ? maxWidth / width : 1;
+    if (height * scale0 > MAX_SHOT_HEIGHT) height = Math.floor(MAX_SHOT_HEIGHT / scale0);
+    clip = { x: 0, y: 0, width, height };
+    beyond = true;
+    note = height < fullHeight ? `full page, cut at ${height} of ${fullHeight}px; use browser_get_text to read the rest` : 'full page';
+  } else {
+    clip = { x: vv.pageX, y: vv.pageY, width: vv.clientWidth, height: vv.clientHeight };
+  }
+  const scale = clip.width > maxWidth ? maxWidth / clip.width : 1;
   const res = await send('Page.captureScreenshot', {
     format: 'jpeg',
     quality,
-    clip: { x: vv.pageX, y: vv.pageY, width, height, scale },
+    clip: { ...clip, scale },
+    captureBeyondViewport: beyond,
   });
-  return { data: res.data, mimeType: 'image/jpeg', width: Math.round(width * scale), height: Math.round(height * scale) };
+  return {
+    data: res.data,
+    mimeType: 'image/jpeg',
+    width: Math.round(clip.width * scale),
+    height: Math.round(clip.height * scale),
+    note,
+  };
 }
 
 export async function getText(send, { offset = 0, maxChars = 20000 } = {}) {
@@ -616,16 +660,361 @@ export async function navigate(send, { url }) {
   return loaded ? `Opened ${href}.` : `Opened ${href} (page is still loading).`;
 }
 
-export async function waitFor(send, { text, timeoutMs = 10000 }) {
+function pageStateInPage(a) {
+  const text = document.body ? document.body.innerText : '';
+  return {
+    hasText: a.text == null ? true : text.includes(a.text),
+    textGone: a.textGone == null ? true : !text.includes(a.textGone),
+    url: location.href,
+    loaded: document.readyState === 'complete',
+  };
+}
+
+/**
+ * Wait until every given condition holds: `text` appears, `textGone` disappears,
+ * the URL contains `urlContains`, and (if `isNetworkQuiet` is given) the page has
+ * loaded and the network has been quiet. Throws with what is still missing.
+ */
+export async function waitForConditions(send, { text, textGone, urlContains, isNetworkQuiet, timeoutMs = 10000 }) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  let st = null;
+  let quiet = false;
+  for (;;) {
     try {
-      const found = await evaluate(send, (t) => !!document.body && document.body.innerText.includes(t), text);
-      if (found) return `Found "${text}" on the page.`;
-    } catch {}
-    await sleep(300);
+      st = await evaluate(send, pageStateInPage, { text: text ?? null, textGone: textGone ?? null });
+    } catch {
+      st = null; // mid-navigation
+    }
+    quiet = !isNetworkQuiet || (!!st?.loaded && isNetworkQuiet());
+    const urlOk = urlContains == null || (st && st.url.includes(urlContains));
+    if (st && st.hasText && st.textGone && urlOk && quiet) break;
+    if (Date.now() >= deadline) {
+      const missing = [];
+      if (text != null && !st?.hasText) missing.push(`"${text}" to appear`);
+      if (textGone != null && !st?.textGone) missing.push(`"${textGone}" to disappear`);
+      if (urlContains != null && !urlOk) missing.push(`the URL to contain "${urlContains}" (now ${st?.url || 'unknown'})`);
+      if (isNetworkQuiet && !quiet) missing.push('the network to go quiet');
+      throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${missing.join(' and ') || 'the page'}.`);
+    }
+    await sleep(150);
   }
-  throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for "${text}".`);
+  if (text != null && textGone == null && urlContains == null && !isNetworkQuiet) return `Found "${text}" on the page.`;
+  const done = [];
+  if (text != null) done.push(`"${text}" is on the page`);
+  if (textGone != null) done.push(`"${textGone}" is gone`);
+  if (urlContains != null) done.push(`the URL contains "${urlContains}"`);
+  if (isNetworkQuiet) done.push('the page has loaded and the network is quiet');
+  return `Done: ${done.join(', ')}.`;
+}
+
+export async function waitFor(send, { text, timeoutMs = 10000 }) {
+  return waitForConditions(send, { text, timeoutMs });
+}
+
+/**
+ * Short JSON for a console.log argument. Chrome sends no object previews for
+ * messages logged before the console was switched on, so we ask the page.
+ */
+export function consolePreviewInPage() {
+  const seen = new WeakSet();
+  let s;
+  try {
+    s = JSON.stringify(this, (k, v) => {
+      if (typeof v === 'bigint') return `${v}n`;
+      if (typeof v === 'function') return `[function ${v.name || ''}]`;
+      if (typeof Node !== 'undefined' && v instanceof Node) return v.nodeType === 1 ? `<${v.tagName.toLowerCase()}>` : v.nodeName;
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return '[Circular]';
+        seen.add(v);
+      }
+      return v;
+    });
+  } catch {
+    s = String(this);
+  }
+  if (s === undefined) s = String(this);
+  return s.length > 500 ? `${s.slice(0, 500)}…` : s;
+}
+
+// ---------------------------------------------------------------------------
+// Hover, drag and drop
+// ---------------------------------------------------------------------------
+
+export async function hover(send, { ref, onPoint }) {
+  const pt = await evaluate(send, locateInPage, { ref, mode: 'point' });
+  if (pt.zeroSize) throw new Error(`${pt.desc} has no visible box to hover over.`);
+  if (onPoint) await onPoint(pt.x, pt.y);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y, button: 'none' });
+  await sleep(400); // menus and tooltips usually open on a short delay
+  return `Hovering over ${pt.desc}.`;
+}
+
+function dragWatchInPage() {
+  window.__cecDrag = { started: false };
+  addEventListener('dragstart', (e) => {
+    // Read defaultPrevented after the page's own handlers have run.
+    setTimeout(() => { window.__cecDrag.started = !e.defaultPrevented; }, 0);
+  }, { capture: true, once: true });
+  return true;
+}
+
+/**
+ * Drag one element onto another. Works for pages that use mouse/pointer events
+ * (sliders, sortable lists, canvas) and for HTML5 drag and drop (draggable=true),
+ * which Chrome only simulates when the drag is intercepted over CDP.
+ *
+ * `events.on(method, fn)` subscribes to CDP events and returns an unsubscribe function.
+ */
+export async function drag(send, { fromRef, toRef, onPoint, events }) {
+  if (fromRef === toRef) throw new Error('from_ref and to_ref are the same element.');
+  // Bring the target into view, then the source, then measure the target again without scrolling.
+  await evaluate(send, locateInPage, { ref: toRef, mode: 'scrollIntoView' });
+  const from = await evaluate(send, locateInPage, { ref: fromRef, mode: 'point' });
+  let to = await evaluate(send, locateInPage, { ref: toRef, mode: 'point', noScroll: true });
+  if (from.zeroSize) throw new Error(`${from.desc} has no visible box to drag.`);
+  if (to.zeroSize) throw new Error(`${to.desc} has no visible box to drop onto.`);
+  if (!to.inView) {
+    // Source and target don't fit on screen together; favour the target and hope the source stays reachable.
+    to = await evaluate(send, locateInPage, { ref: toRef, mode: 'point' });
+  }
+
+  if (onPoint) await onPoint(from.x, from.y);
+  // Moving the mouse can itself change the layout (a tooltip elsewhere closes, a row
+  // highlights), so park it on the source, let the page settle, then measure again.
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none' });
+  await sleep(120);
+  const from2 = await evaluate(send, locateInPage, { ref: fromRef, mode: 'point', noScroll: true });
+  const to2 = await evaluate(send, locateInPage, { ref: toRef, mode: 'point', noScroll: true });
+  if (!from2.zeroSize) Object.assign(from, { x: from2.x, y: from2.y });
+  if (!to2.zeroSize && to2.inView) Object.assign(to, { x: to2.x, y: to2.y });
+
+  const steps = 8;
+  const path = (i) => ({ x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps });
+
+  await evaluate(send, dragWatchInPage).catch(() => {});
+  let intercepted = null;
+  const off = events ? events.on('Input.dragIntercepted', (p) => { intercepted = p.data; }) : () => {};
+  let html5 = false;
+  try {
+    await send('Input.setInterceptDrags', { enabled: true }).catch(() => {});
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none' });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 });
+    const first = path(1);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: first.x, y: first.y, button: 'left', buttons: 1 });
+    // Did the page start an HTML5 drag? Give it a moment to fire dragstart and Chrome to hand us the data.
+    let started = false;
+    for (let i = 0; i < 12 && !intercepted; i++) {
+      await sleep(25);
+      started = started || (await evaluate(send, () => !!(window.__cecDrag && window.__cecDrag.started)).catch(() => false));
+      if (!started && i >= 3) break; // plain mouse-driven widget
+    }
+    if (started) for (let i = 0; i < 20 && !intercepted; i++) await sleep(25);
+    html5 = !!intercepted;
+  } finally {
+    off();
+    await send('Input.setInterceptDrags', { enabled: false }).catch(() => {});
+  }
+
+  if (html5) {
+    const data = intercepted;
+    const first = path(1);
+    await send('Input.dispatchDragEvent', { type: 'dragEnter', x: first.x, y: first.y, data });
+    for (let i = 2; i <= steps; i++) {
+      const p = path(i);
+      await send('Input.dispatchDragEvent', { type: 'dragOver', x: p.x, y: p.y, data });
+    }
+    await send('Input.dispatchDragEvent', { type: 'drop', x: to.x, y: to.y, data });
+  } else {
+    for (let i = 2; i <= steps; i++) {
+      const p = path(i);
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button: 'left', buttons: 1 });
+      await sleep(16);
+    }
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1 });
+  }
+  if (onPoint) await onPoint(to.x, to.y);
+  await settle(send);
+  return `Dragged ${from.desc} onto ${to.desc}${html5 ? ' (HTML drag and drop)' : ''}.`;
+}
+
+// ---------------------------------------------------------------------------
+// File upload
+// ---------------------------------------------------------------------------
+
+/** The <input type=file> that a ref stands for: itself, its label's control, or one inside or next to it. */
+function fileInputInPage(arg) {
+  function find(root) {
+    const hit = root.querySelector(`[data-cec-ref="${arg.ref}"]`);
+    if (hit) return hit;
+    for (const e of root.querySelectorAll('*')) {
+      if (e.shadowRoot) { const r = find(e.shadowRoot); if (r) return r; }
+      if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') {
+        try { if (e.contentDocument) { const r = find(e.contentDocument); if (r) return r; } } catch {}
+      }
+    }
+    return null;
+  }
+  const el = find(document);
+  if (!el) throw new Error(`No element with ref ${arg.ref} on the page. The page probably changed; take a new snapshot.`);
+  const isFile = (n) => n && n.tagName === 'INPUT' && (n.type || '').toLowerCase() === 'file';
+  if (isFile(el)) return el;
+  if (el.tagName === 'LABEL' && isFile(el.control)) return el.control;
+  const inside = el.querySelectorAll('input[type=file]');
+  if (inside.length === 1) return inside[0];
+  let up = el.parentElement;
+  for (let i = 0; up && i < 4; i++, up = up.parentElement) {
+    const near = up.querySelectorAll('input[type=file]');
+    if (near.length === 1) return near[0];
+    if (near.length > 1) break;
+  }
+  return null;
+}
+
+/** A CDP object handle for whatever `fn` returns in the page. */
+async function evaluateHandle(send, fn, arg) {
+  const res = await send('Runtime.evaluate', {
+    expression: `(${fn.toString()})(${JSON.stringify(arg ?? null)})`,
+    returnByValue: false,
+    awaitPromise: true,
+    objectGroup: 'cec-handle',
+  });
+  if (res.exceptionDetails) {
+    const d = res.exceptionDetails;
+    throw new Error(firstLine(d.exception?.description || d.text || 'Script error'));
+  }
+  return res.result;
+}
+
+/**
+ * Put local files into a file input. `ref` may be the input itself or the
+ * page's own "Upload" button; if no input can be found next to it, the button is
+ * clicked and the file chooser it opens is answered instead.
+ */
+export async function setInputFiles(send, { ref, files, events, onPoint }) {
+  const names = files.map((f) => String(f).split(/[\\/]/).pop()).join(', ');
+  try {
+    const handle = await evaluateHandle(send, fileInputInPage, { ref });
+    if (handle.objectId && handle.subtype !== 'null') {
+      await send('DOM.setFileInputFiles', { files, objectId: handle.objectId });
+      await settle(send);
+      return `Attached ${names}.`;
+    }
+  } finally {
+    await send('Runtime.releaseObjectGroup', { objectGroup: 'cec-handle' }).catch(() => {});
+  }
+  if (!events) throw new Error(`Ref ${ref} is not a file input, and none was found next to it.`);
+
+  // Custom upload buttons: click and catch the file chooser they open.
+  let chooser = null;
+  const off = events.on('Page.fileChooserOpened', (p) => { chooser = p; });
+  try {
+    await send('Page.enable', {}).catch(() => {});
+    await send('Page.setInterceptFileChooserDialog', { enabled: true });
+    await click(send, { ref, onPoint });
+    for (let i = 0; i < 60 && !chooser; i++) await sleep(50);
+  } finally {
+    off();
+    await send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
+  }
+  if (!chooser) {
+    throw new Error(`Ref ${ref} is not a file input, and clicking it did not open a file chooser. Find the upload button or "file-upload" field in the snapshot.`);
+  }
+  if (chooser.mode === 'selectSingle' && files.length > 1) {
+    throw new Error('This upload field takes only one file.');
+  }
+  await send('DOM.setFileInputFiles', { files, backendNodeId: chooser.backendNodeId });
+  await settle(send);
+  return `Attached ${names} (through the page's upload button).`;
+}
+
+// ---------------------------------------------------------------------------
+// Running the AI's own JavaScript (only when the user allows it)
+// ---------------------------------------------------------------------------
+
+function serializeInPage() {
+  const seen = new WeakSet();
+  try {
+    return JSON.stringify(this, (k, v) => {
+      if (typeof v === 'bigint') return `${v}n`;
+      if (typeof v === 'function') return `[function ${v.name || ''}]`;
+      if (typeof Node !== 'undefined' && v instanceof Node) {
+        return v.nodeType === 1 ? `<${v.tagName.toLowerCase()}${v.id ? `#${v.id}` : ''}>` : v.nodeName;
+      }
+      if (typeof Window !== 'undefined' && v instanceof Window) return '[Window]';
+      if (v instanceof Map) return Object.fromEntries(v);
+      if (v instanceof Set) return [...v];
+      if (v && typeof v === 'object') {
+        if (seen.has(v)) return '[Circular]';
+        seen.add(v);
+      }
+      return v;
+    }, 2);
+  } catch (e) {
+    return String(this);
+  }
+}
+
+/**
+ * Run code in the page and describe the result. `code` is an expression or
+ * statements (top-level await works; the last expression is the result), or a
+ * function such as "() => document.title", which is called.
+ */
+export async function runScript(send, { code, maxChars = 10000, timeoutMs = 10000 }) {
+  let expression = String(code || '').trim();
+  if (!expression) throw new Error('code is empty.');
+  if (/^(async\s+)?(function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(expression)) expression = `(${expression})()`;
+  const res = await send('Runtime.evaluate', {
+    expression,
+    replMode: true,
+    awaitPromise: true,
+    returnByValue: false,
+    userGesture: true,
+    timeout: timeoutMs, // stops endless loops (but not a promise that never settles)
+    objectGroup: 'cec-eval',
+  }).catch((e) => {
+    if (/Internal error|terminated/i.test(e?.message || '')) {
+      throw new Error(`The script was stopped after ${Math.round(timeoutMs / 1000)}s (endless loop or too slow).`);
+    }
+    throw e;
+  });
+  try {
+    if (res.exceptionDetails) {
+      const d = res.exceptionDetails;
+      const desc = d.exception?.description || d.exception?.value || d.text || 'Script error';
+      throw new Error(`The script threw: ${String(desc).split('\n').slice(0, 3).join('\n')}`);
+    }
+    let r = res.result || {};
+    if (r.subtype === 'promise' && r.objectId) {
+      // e.g. "fetch(...)" or a called async function: wait for what it resolves to.
+      const settled = await send('Runtime.awaitPromise', { promiseObjectId: r.objectId, returnByValue: false });
+      if (settled.exceptionDetails) {
+        const d = settled.exceptionDetails;
+        const desc = d.exception?.description || d.exception?.value || d.text || 'Promise rejected';
+        throw new Error(`The script's promise rejected: ${String(desc).split('\n').slice(0, 3).join('\n')}`);
+      }
+      r = settled.result || {};
+    }
+    let out;
+    if (r.type === 'undefined') out = 'undefined';
+    else if (r.unserializableValue) out = r.unserializableValue;
+    else if (r.type === 'string') out = JSON.stringify(r.value);
+    else if (r.subtype === 'null') out = 'null';
+    else if (r.type !== 'object' && r.type !== 'function') out = String(r.value);
+    else if (r.type === 'function') out = (r.description || 'function').split('\n')[0];
+    else if (r.subtype === 'node') out = r.description || 'node';
+    else {
+      const ser = await send('Runtime.callFunctionOn', {
+        objectId: r.objectId,
+        functionDeclaration: serializeInPage.toString(),
+        returnByValue: true,
+      });
+      out = ser.result?.value ?? r.description ?? 'object';
+    }
+    out = String(out);
+    return out.length > maxChars ? `${out.slice(0, maxChars)}\n… [${out.length - maxChars} more characters]` : out;
+  } finally {
+    await send('Runtime.releaseObjectGroup', { objectGroup: 'cec-eval' }).catch(() => {});
+  }
 }
 
 export const _internal = { parseKey, REF_ATTR };

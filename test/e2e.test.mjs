@@ -2,7 +2,8 @@
 // server, and an MCP client calling tools. Edge runs the same Chromium
 // extension platform, so this exercises the same code paths.
 //
-// Uses port 18765 (the extension's default). Skips if it is busy.
+// Runs the server as `--browser chrome` on port 18766, which is also the extension's
+// default outside Edge, so this covers the Chrome setup. Skips if the port is busy.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -15,11 +16,11 @@ import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { startStaticServer } from './helpers.mjs';
+import { startStaticServer, BROWSER_OPTS } from './helpers.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXTENSION = path.join(ROOT, 'extension');
-const PORT = 18765;
+const PORT = 18766;
 
 const portFree = () =>
   new Promise((resolve) => {
@@ -45,14 +46,14 @@ before(async () => {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [path.join(ROOT, 'server', 'src', 'index.js')],
-      env: { ...process.env, EDGE_CONNECTOR_PORT: String(PORT), EDGE_CONNECTOR_CONNECT_WAIT_MS: '3000' },
+      args: [path.join(ROOT, 'server', 'src', 'index.js'), '--browser', 'chrome'],
+      env: { ...process.env, EDGE_CONNECTOR_PORT: '', EDGE_CONNECTOR_CONNECT_WAIT_MS: '3000' },
       stderr: 'pipe',
     }),
   );
   userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cec-e2e-'));
   context = await chromium.launchPersistentContext(userDataDir, {
-    channel: 'chromium',
+    ...BROWSER_OPTS,
     headless: true,
     viewport: { width: 1100, height: 750 },
     args: [`--disable-extensions-except=${EXTENSION}`, `--load-extension=${EXTENSION}`],
@@ -82,11 +83,14 @@ test('extension connects to the server', { skip }, async () => {
   const state = await popup({ cmd: 'getState' });
   assert.equal(state.connected, true);
   assert.deepEqual(state.clients, ['Claude Code']);
+  assert.equal(state.settings.port, PORT, 'the extension picks the Chrome port outside Edge');
+  const { tools } = await client.listTools();
+  assert.match(tools.find((t) => t.name === 'browser_tabs').title, /Google Chrome/);
 });
 
 test('--check reports a healthy setup while an AI app is running', { skip }, async () => {
-  const { stdout } = await promisify(execFile)(process.execPath, [path.join(ROOT, 'server', 'src', 'index.js'), '--check'], {
-    env: { ...process.env, EDGE_CONNECTOR_PORT: String(PORT) },
+  const { stdout } = await promisify(execFile)(process.execPath, [path.join(ROOT, 'server', 'src', 'index.js'), '--check', '--browser', 'chrome'], {
+    env: { ...process.env, EDGE_CONNECTOR_PORT: '' },
     timeout: 30000,
   });
   assert.match(stdout, /Another Claude Connector server is already running/);
@@ -301,6 +305,178 @@ test('the overlay and tab group can be switched off', { skip }, async () => {
   assert.equal((await tabInfo(tabId)).groupId, -1);
   await popup({ cmd: 'setShared', tabId, on: false });
   await popup({ cmd: 'saveSettings', settings: { showOverlay: true, groupTabs: true } });
+});
+
+// ---------------------------------------------------------------------------
+// 0.2 tools, through the real extension (chrome.debugger) and server
+// ---------------------------------------------------------------------------
+
+const labTab = async (q) => openedId(text(await call('browser_open_tab', { url: `${site.url}/lab.html?t=${q}`, snapshot: false })));
+
+test('console messages: logged before the AI looked, uncaught errors, levels, and no duplicates after re-attaching', { skip }, async () => {
+  await popup({ cmd: 'saveSettings', settings: { idleSeconds: 1 } });
+  const tabId = await labTab('console');
+  let out = text(await call('browser_console_messages', { tab_id: tabId }));
+  assert.match(out, /untrusted web data/);
+  assert.match(out, /\[info\] .*lab loaded \{"a":1,"list":\[1,2\]\}/, 'objects logged before the AI looked still show their contents');
+  assert.match(out, /\[warn\] .*careful: oldApi is deprecated/);
+  assert.match(out, /\[error\] .*boom on load/);
+  assert.doesNotMatch(out, /debug detail/, 'debug is hidden by default');
+  assert.match(text(await call('browser_console_messages', { tab_id: tabId, level: 'debug' })), /debug detail/);
+
+  const snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  await call('browser_click', { tab_id: tabId, ref: refFor(snap, /button "Throw an error"/), snapshot: false });
+  out = text(await call('browser_console_messages', { tab_id: tabId, level: 'error' }));
+  assert.match(out, /Uncaught TypeError: cart is undefined/);
+  assert.doesNotMatch(out, /lab loaded/);
+
+  // The debugger is released when idle; reading again re-attaches and Chrome replays the console.
+  await sleep(2500);
+  out = text(await call('browser_console_messages', { tab_id: tabId, pattern: 'boom' }));
+  assert.equal(out.match(/boom on load/g)?.length, 1, `exactly once:\n${out}`);
+
+  await call('browser_console_messages', { tab_id: tabId, clear: true });
+  await sleep(2500); // re-attach again: cleared messages must not come back
+  out = text(await call('browser_console_messages', { tab_id: tabId, level: 'debug' }));
+  assert.doesNotMatch(out, /boom on load/);
+  await popup({ cmd: 'setShared', tabId, on: false });
+  await popup({ cmd: 'saveSettings', settings: { idleSeconds: 30 } });
+});
+
+test('network requests: a failing API call with its body, and secrets hidden', { skip }, async () => {
+  const tabId = await labTab('network');
+  const snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  const after = text(await call('browser_click', { tab_id: tabId, ref: refFor(snap, /button "Call the API"/) }));
+  assert.match(after, /API said 500/, 'the snapshot after a click waits for the API call it started');
+
+  const list = text(await call('browser_network_requests', { tab_id: tabId, only_errors: true }));
+  const line = list.split('\n').find((l) => /\/api\/fail/.test(l));
+  assert.ok(line, list);
+  assert.match(line, /^#\d+ POST 500 fetch http:\/\/127\.0\.0\.1:\d+\/api\/fail\?session=redacted&page=2/);
+  const id = Number(line.match(/^#(\d+)/)[1]);
+
+  const detail = text(await call('browser_network_requests', { tab_id: tabId, request_id: id }));
+  assert.match(detail, /authorization: \[redacted\]/i);
+  assert.match(detail, /x-trace: t-1/);
+  assert.match(detail, /"user":"shiv","password":"\[redacted\]","qty":2/);
+  assert.match(detail, /Response body:\n\{"error":"database is down","token":"\[redacted\]"\}/);
+  for (const secret of ['hunter2', 'abc.def', 's3cr3t', 'topsecret', 'tok-123']) assert.doesNotMatch(detail + list, new RegExp(secret));
+
+  const docs = text(await call('browser_network_requests', { tab_id: tabId, types: ['document'] }));
+  assert.match(docs, /GET 200 document .*lab\.html\?t=network/, 'the page load itself is recorded');
+  await popup({ cmd: 'setShared', tabId, on: false });
+});
+
+test('running JavaScript needs the user to allow it', { skip }, async () => {
+  const tabId = await labTab('js');
+  const off = await call('browser_evaluate', { tab_id: tabId, code: 'document.title' });
+  assert.equal(off.isError, true);
+  assert.match(text(off), /turned off.*Let AI run JavaScript on pages/s);
+  assert.equal((await popup({ cmd: 'getState' })).settings.allowJavaScript, false, 'off by default');
+
+  await popup({ cmd: 'saveSettings', settings: { allowJavaScript: true } });
+  const on = text(await call('browser_evaluate', { tab_id: tabId, code: 'async () => (await fetch("/api/slow")).status + document.title' }));
+  assert.match(on, /Result:\n"200Connector lab"/);
+  const err = await call('browser_evaluate', { tab_id: tabId, code: 'missing()' });
+  assert.equal(err.isError, true);
+  assert.match(text(err), /missing is not defined/);
+
+  await popup({ cmd: 'saveSettings', settings: { allowJavaScript: false } });
+  await popup({ cmd: 'setShared', tabId, on: false });
+});
+
+test('batch: fill and submit a form in one call, and stop at a failing step', { skip }, async () => {
+  const opened = text(await call('browser_open_tab', { url: `${site.url}/form.html?t=batch` }));
+  const tabId = openedId(opened);
+  const res = text(await call('browser_batch', {
+    tab_id: tabId,
+    actions: [
+      { action: 'type', ref: refFor(opened, /textbox "Email address"/), text: 'batch@example.com' },
+      { action: 'select_option', ref: refFor(opened, /combobox "Country"/), option: 'India' },
+      { action: 'click', ref: refFor(opened, /checkbox "I accept the terms"/) },
+      { action: 'click', ref: refFor(opened, /button "Place order"/) },
+      { action: 'wait', text: 'Submitted' },
+    ],
+  }));
+  assert.match(res, /Ran 5 steps:\n1\. Typed 17 characters.*\n2\. Selected "India".*\n3\. Clicked.*\n4\. Clicked.*\n5\. Found "Submitted" on the page/);
+  assert.match(res, /Submitted: batch@example\.com \/ in \/ true/, 'one snapshot at the end');
+
+  const stopped = text(await call('browser_batch', {
+    tab_id: tabId,
+    actions: [{ action: 'press_key', key: 'Escape' }, { action: 'click', ref: 9999 }, { action: 'press_key', key: 'Tab' }],
+  }));
+  assert.match(stopped, /Batch finished with 1 failed step:\n1\. Pressed Escape\.\n2\. FAILED \(click\): No element with ref 9999.*\nStopped\. Steps 3–3 were not run\./);
+
+  await popup({ cmd: 'saveSettings', settings: { blockedSites: ['127.0.0.1'] } });
+  const blocked = await call('browser_batch', { tab_id: tabId, actions: [{ action: 'press_key', key: 'Tab' }] });
+  assert.equal(blocked.isError, true);
+  assert.match(text(blocked), /blocked Claude Connector/);
+  await popup({ cmd: 'saveSettings', settings: { blockedSites: [] } });
+  await popup({ cmd: 'setShared', tabId, on: false });
+});
+
+test('hover, drag and drop, and file upload', { skip }, async () => {
+  const tabId = await labTab('input');
+  let snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  const hovered = text(await call('browser_hover', { tab_id: tabId, ref: refFor(snap, /button "Hover for help"/) }));
+  assert.match(hovered, /Hovering over/);
+  assert.match(hovered, /Tooltip: shipping is free/);
+
+  snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  const dragged = text(await call('browser_drag', { tab_id: tabId, from_ref: refFor(snap, /draggable "Card A"/), to_ref: refFor(snap, /"Done column"/) }));
+  assert.match(dragged, /\(HTML drag and drop\)/);
+  assert.match(dragged, /Dropped cardA in Done/);
+
+  snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  const mouse = text(await call('browser_drag', { tab_id: tabId, from_ref: refFor(snap, /"Mouse handle"/), to_ref: refFor(snap, /"Mouse target"/) }));
+  assert.match(mouse, /Mouse drop OK/);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cec-e2e-up-'));
+  try {
+    const file = path.join(dir, 'resume.txt');
+    fs.writeFileSync(file, 'my resume');
+    snap = text(await call('browser_snapshot', { tab_id: tabId }));
+    const up = text(await call('browser_upload_file', { tab_id: tabId, ref: refFor(snap, /file-upload "Resume"/), paths: [file] }));
+    assert.match(up, /Attached resume\.txt\./);
+    assert.match(up, /resume: resume\.txt \(9 bytes\)/);
+    // A custom button that opens a hidden file input elsewhere on the page.
+    const viaButton = text(await call('browser_upload_file', { tab_id: tabId, ref: refFor(up, /button "Choose photo"/), paths: [file] }));
+    assert.match(viaButton, /through the page's upload button/);
+    assert.match(viaButton, /photo: resume\.txt \(9 bytes\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  await popup({ cmd: 'setShared', tabId, on: false });
+});
+
+test('smart waits and full-page screenshots', { skip }, async () => {
+  const tabId = await labTab('wait');
+  let snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  await call('browser_click', { tab_id: tabId, ref: refFor(snap, /button "Start job"/), snapshot: false });
+  const gone = text(await call('browser_wait', { tab_id: tabId, text_gone: 'Loading…', snapshot: true }));
+  assert.match(gone, /"Loading…" is gone/);
+  assert.match(gone, /Job finished/);
+
+  snap = text(await call('browser_snapshot', { tab_id: tabId }));
+  await call('browser_click', { tab_id: tabId, ref: refFor(snap, /button "Go to step 2"/), snapshot: false });
+  assert.match(text(await call('browser_wait', { tab_id: tabId, url_contains: '#step2' })), /URL contains "#step2"/);
+
+  await call('browser_click', { tab_id: tabId, ref: refFor(snap, /button "Slow fetch"/), snapshot: false });
+  const idle = text(await call('browser_wait', { tab_id: tabId, network_idle: true, snapshot: true }));
+  assert.match(idle, /network is quiet/);
+  assert.match(idle, /Slow done/);
+
+  const timeout = await call('browser_wait', { tab_id: tabId, text: 'never here', seconds: 1 });
+  assert.equal(timeout.isError, true);
+  assert.match(text(timeout), /Timed out after 1s waiting for "never here" to appear/);
+
+  const full = await call('browser_screenshot', { tab_id: tabId, full_page: true });
+  assert.equal(full.content[0].type, 'image');
+  const [, w, h] = text(full).match(/\((\d+)x(\d+), full page\)/);
+  assert.ok(Number(h) > 2600 && Number(w) <= 1280, `${w}x${h}`);
+  const el = await call('browser_screenshot', { tab_id: tabId, ref: refFor(snap, /button "Hover for help"/) });
+  assert.match(text(el), /element button "Hover for help"/);
+  await popup({ cmd: 'setShared', tabId, on: false });
 });
 
 test('stop all un-shares every tab', { skip }, async () => {

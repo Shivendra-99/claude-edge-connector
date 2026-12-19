@@ -9,7 +9,22 @@ export const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 
 export function startStaticServer(dir = FIXTURES) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
-      const name = decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/^\/+/, '') || 'form.html';
+      const pathname = new URL(req.url, 'http://x').pathname;
+      // Small fake API for the network tests.
+      if (pathname === '/api/fail') {
+        req.resume();
+        res.writeHead(500, { 'content-type': 'application/json', 'set-cookie': 'sid=topsecret' });
+        res.end(JSON.stringify({ error: 'database is down', token: 'tok-123' }));
+        return;
+      }
+      if (pathname === '/api/slow') {
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true}');
+        }, 1200);
+        return;
+      }
+      const name = decodeURIComponent(pathname).replace(/^\/+/, '') || 'form.html';
       const file = path.join(dir, path.normalize(name));
       if (!file.startsWith(dir) || !fs.existsSync(file)) {
         res.writeHead(404).end('not found');
@@ -24,3 +39,11 @@ export function startStaticServer(dir = FIXTURES) {
     });
   });
 }
+
+/**
+ * Playwright launch options. Set CHROMIUM_PATH to run the tests in another Chromium
+ * build (for example Chrome for Testing) instead of Playwright's own.
+ */
+export const BROWSER_OPTS = process.env.CHROMIUM_PATH
+  ? { executablePath: process.env.CHROMIUM_PATH }
+  : { channel: 'chromium' };
