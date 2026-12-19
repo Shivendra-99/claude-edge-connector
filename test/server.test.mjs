@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
 import { WebSocket } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -51,7 +53,7 @@ function fakeExtension(port, handlers, { origin = EXT_ORIGIN } = {}) {
       ext.requests.push(msg);
       try {
         const h = handlers[msg.method];
-        if (!h) throw new Error(`no fake handler for ${msg.method}`);
+        if (!h) throw new Error(`Unknown method: ${msg.method}`); // what the real extension says
         ws.send(JSON.stringify({ type: 'response', id: msg.id, result: await h(msg.params) }));
       } catch (e) {
         ws.send(JSON.stringify({ type: 'response', id: msg.id, error: { message: e.message } }));
@@ -98,6 +100,11 @@ const handlers = {
   type: () => {
     throw new Error('The user has blocked Claude Connector on mybank.com.');
   },
+  batch: (p) => ({ tabId: 7, message: `Ran ${p.actions.length} steps`, title: 'Inbox', url: 'https://mail.example.com/' }),
+  wait: () => ({ tabId: 7, message: 'Done.', title: 'Inbox', url: 'https://mail.example.com/' }),
+  upload_file: (p) => ({ tabId: 7, message: `Attached ${p.paths.length}`, title: 'Inbox', url: 'https://mail.example.com/' }),
+  console_messages: () => ({ tabId: 7, title: 'Inbox', url: 'https://mail.example.com/', text: '[error] 10:00:00 boom' }),
+  evaluate: () => ({ tabId: 7, title: 'Inbox', url: 'https://mail.example.com/', message: 'Ran the script.', result: '42' }),
 };
 
 test('tools round-trip through the bridge to the extension', async () => {
@@ -108,9 +115,10 @@ test('tools round-trip through the bridge to the extension', async () => {
 
     const tools = (await client.listTools()).tools.map((t) => t.name).sort();
     assert.deepEqual(tools, [
-      'browser_click', 'browser_close_tab', 'browser_get_text', 'browser_navigate', 'browser_open_tab',
-      'browser_press_key', 'browser_screenshot', 'browser_scroll', 'browser_select_option', 'browser_snapshot',
-      'browser_tabs', 'browser_type', 'browser_wait',
+      'browser_batch', 'browser_click', 'browser_close_tab', 'browser_console_messages', 'browser_drag',
+      'browser_evaluate', 'browser_get_text', 'browser_hover', 'browser_navigate', 'browser_network_requests',
+      'browser_open_tab', 'browser_press_key', 'browser_screenshot', 'browser_scroll', 'browser_select_option',
+      'browser_snapshot', 'browser_tabs', 'browser_type', 'browser_upload_file', 'browser_wait',
     ]);
 
     assert.match(text(await client.callTool({ name: 'browser_tabs', arguments: {} })), /id 7 \(current\) \(visible\): Inbox/);
@@ -130,6 +138,29 @@ test('tools round-trip through the bridge to the extension', async () => {
     const blocked = await client.callTool({ name: 'browser_type', arguments: { ref: 1, text: 'x' } });
     assert.equal(blocked.isError, true);
     assert.match(text(blocked), /blocked Claude Connector on mybank\.com/);
+
+    // Batch steps use the same snake_case names as the single tools; the extension gets camelCase.
+    await client.callTool({
+      name: 'browser_batch',
+      arguments: { actions: [{ action: 'click', ref: 2, double_click: true }, { action: 'wait', text_gone: 'Loading' }], stop_on_error: false },
+    });
+    assert.deepEqual(ext.requests.at(-1).params, {
+      actions: [{ action: 'click', ref: 2, doubleClick: true }, { action: 'wait', textGone: 'Loading' }], stopOnError: false,
+    });
+    const badStep = await client.callTool({ name: 'browser_batch', arguments: { actions: [{ action: 'fly', ref: 1 }] } });
+    assert.equal(badStep.isError, true, 'unknown batch actions are rejected by the schema');
+
+    await client.callTool({ name: 'browser_wait', arguments: { url_contains: '/done', network_idle: true, seconds: 3 } });
+    assert.deepEqual(ext.requests.at(-1).params, { urlContains: '/done', networkIdle: true, seconds: 3 });
+
+    const logs = text(await client.callTool({ name: 'browser_console_messages', arguments: { level: 'error' } }));
+    assert.match(logs, /untrusted web data[^]*\[error\] 10:00:00 boom/, 'console output is labelled untrusted');
+    assert.match(text(await client.callTool({ name: 'browser_evaluate', arguments: { code: '6*7' } })), /Result:\n42/);
+
+    // An older extension that doesn't know a new tool gets an "update the extension" hint.
+    const old = await client.callTool({ name: 'browser_hover', arguments: { ref: 1 } });
+    assert.equal(old.isError, true);
+    assert.match(text(old), /needs a newer Claude Connector extension/);
 
     // The extension popup learns which MCP client is connected (friendly name).
     await until(() => ext.clients.includes('Claude Desktop'));
@@ -215,5 +246,44 @@ test('a second MCP client relays through the first, and takes over when it exits
   } finally {
     await second.close();
     await first.close().catch(() => {});
+  }
+});
+
+test('upload paths are checked before anything reaches the browser', async () => {
+  const port = await freePort();
+  const client = await startClient(port, 'claude-code');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cec-up-'));
+  try {
+    const ext = await fakeExtension(port, handlers);
+    const ok = path.join(dir, 'resume.pdf');
+    fs.writeFileSync(ok, 'pdf');
+    fs.mkdirSync(path.join(dir, '.ssh'));
+    const key = path.join(dir, '.ssh', 'notes.txt');
+    fs.writeFileSync(key, 'k');
+    const pem = path.join(dir, 'server.pem');
+    fs.writeFileSync(pem, 'k');
+    fs.symlinkSync(key, path.join(dir, 'innocent.txt'));
+    const upload = (paths) => client.callTool({ name: 'browser_upload_file', arguments: { ref: 4, paths } });
+
+    assert.match(text(await upload([ok])), /Attached 1/);
+    assert.deepEqual(ext.requests.at(-1).params.paths, [fs.realpathSync(ok)]);
+    const before = ext.requests.length;
+    for (const [bad, why] of [
+      [[key], /hidden, key, password/],
+      [[pem], /hidden, key, password/],
+      [[path.join(dir, 'innocent.txt')], /hidden, key, password/],
+      [['resume.pdf'], /full path/],
+      [[path.join(dir, 'missing.pdf')], /File not found/],
+      [[dir], /Not a file/],
+    ]) {
+      const res = await upload(bad);
+      assert.equal(res.isError, true, `${bad} must be refused`);
+      assert.match(text(res), why);
+    }
+    assert.equal(ext.requests.length, before, 'refused uploads never reach the extension');
+    ext.ws.close();
+  } finally {
+    await client.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

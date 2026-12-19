@@ -17,8 +17,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 const EXTENSION_ORIGIN = /^(chrome-extension|extension):\/\/([a-p]{32})$/;
 
-export const NOT_CONNECTED =
-  'The Claude Connector extension is not connected. Check that Microsoft Edge is open, the Claude Connector extension is ' +
+const notConnected = (browserName) =>
+  `The Claude Connector extension is not connected. Check that ${browserName} is open, the Claude Connector extension is ` +
   'installed and enabled, and its popup says "Connected".';
 
 export class Bridge {
@@ -27,14 +27,16 @@ export class Bridge {
    * @param {number} opts.port
    * @param {string} opts.version   server version, sent to the extension
    * @param {string[]} [opts.allowedExtensionIds]  if set, only these extension ids may connect
+   * @param {string} [opts.browserName]  browser the extension runs in, for error messages
    * @param {number} [opts.connectWaitMs]  how long a request waits for the extension to connect
    * @param {(msg: string) => void} [opts.log]
    */
-  constructor({ port, version, allowedExtensionIds = [], connectWaitMs = 15000, log = () => {} }) {
+  constructor({ port, version, allowedExtensionIds = [], browserName = 'Microsoft Edge', connectWaitMs = 15000, log = () => {} }) {
     this.port = port;
     this.connectWaitMs = connectWaitMs;
     this.version = version;
     this.allowedExtensionIds = allowedExtensionIds;
+    this.browserName = browserName;
     this.log = log;
     this.role = null; // 'hub' | 'peer' | null while (re)connecting
     this.clientName = null; // name of the MCP client using this process
@@ -81,7 +83,7 @@ export class Bridge {
   /**
    * Send a request to the extension and wait for its answer.
    * Waits a little for the extension to (re)connect before giving up, because
-   * Edge may have put its service worker to sleep.
+   * the browser may have put its service worker to sleep.
    */
   async request(method, params = {}, { timeoutMs = 60000, connectWaitMs = this.connectWaitMs } = {}) {
     const deadline = Date.now() + connectWaitMs;
@@ -90,7 +92,7 @@ export class Bridge {
       if (this.role === 'peer' && this.hubSocket?.readyState === WebSocket.OPEN) {
         return this.#call(this.hubSocket, method, params, timeoutMs);
       }
-      if (Date.now() > deadline) throw new Error(NOT_CONNECTED);
+      if (Date.now() > deadline) throw new Error(notConnected(this.browserName));
       await new Promise((r) => setTimeout(r, 250));
     }
     throw new Error('Claude Connector server is shutting down.');
@@ -107,7 +109,7 @@ export class Bridge {
         reject(new Error(`The browser did not answer within ${Math.round(timeoutMs / 1000)}s (${method}).`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer, socket });
-      this.#send(socket, { type: 'request', id, method, params, client });
+      this.#send(socket, { type: 'request', id, method, params, client, timeoutMs });
     });
   }
 
@@ -249,7 +251,7 @@ export class Bridge {
       }
       if (msg.type !== 'request') return;
       try {
-        if (!this.extension) throw new Error(NOT_CONNECTED);
+        if (!this.extension) throw new Error(notConnected(this.browserName));
         const client = this.peers.get(ws) || msg.client || null;
         const result = await this.#call(this.extension, msg.method, msg.params, msg.timeoutMs || 60000, client);
         this.#send(ws, { type: 'response', id: msg.id, result });

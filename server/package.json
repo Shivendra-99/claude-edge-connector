@@ -1,12 +1,15 @@
 {
   "name": "claude-edge-connector",
-  "version": "0.1.4",
-  "description": "MCP server for Claude Connector: let Claude and other MCP clients control the Microsoft Edge tabs you share.",
+  "version": "0.2.0",
+  "description": "MCP server for Claude Connector: let Claude and other MCP clients control the Microsoft Edge or Google Chrome tabs you share.",
   "keywords": [
     "mcp",
     "model-context-protocol",
     "microsoft-edge",
+    "google-chrome",
     "browser-automation",
+    "devtools",
+    "debugging",
     "claude",
     "ai-agent"
   ],

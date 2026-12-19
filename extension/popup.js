@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 let currentTab = null;
+const IS_EDGE = /Edg\//.test(navigator.userAgent);
 
 const call = (msg) =>
   chrome.runtime.sendMessage(msg).then((res) => {
@@ -40,11 +41,11 @@ function render(state) {
     toggle.classList.toggle('stop', isShared);
     toggle.disabled = !isShared && (!canShare(currentTab.url) || !!blocked);
     $('curNote').textContent = !canShare(currentTab.url)
-      ? 'Browser pages like edge://settings cannot be shared.'
+      ? `Browser pages like ${IS_EDGE ? 'edge' : 'chrome'}://settings cannot be shared.`
       : blocked
         ? `${blocked} is on your blocked list.`
         : isShared
-          ? 'While the AI is working here, Edge shows a "started debugging this browser" bar. It goes away about 30 seconds after the AI stops. Press Cancel on it to stop everything.'
+          ? `While the AI is working here, ${IS_EDGE ? 'Edge' : 'Chrome'} shows a "started debugging this browser" bar. It goes away about 30 seconds after the AI stops. Press Cancel on it to stop everything.`
           : '';
   }
 
@@ -81,6 +82,7 @@ function render(state) {
     $('allowOpen').checked = state.settings.allowOpenTabs;
     $('groupTabs').checked = state.settings.groupTabs;
     $('showOverlay').checked = state.settings.showOverlay;
+    $('allowJs').checked = !!state.settings.allowJavaScript;
     $('blocked').value = state.settings.blockedSites.join('\n');
     $('port').value = state.settings.port;
   }
@@ -123,6 +125,7 @@ async function main() {
         allowOpenTabs: $('allowOpen').checked,
         groupTabs: $('groupTabs').checked,
         showOverlay: $('showOverlay').checked,
+        allowJavaScript: $('allowJs').checked,
         blockedSites,
       },
     });
