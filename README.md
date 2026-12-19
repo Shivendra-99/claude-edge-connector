@@ -112,9 +112,13 @@ npx claude-edge-connector --check
 
 It should print `OK: connected to Microsoft Edge …`. The extension popup also shows a green **Connected** dot and the name of your AI app.
 
-### 4. Optional: add the skill
+### 4. The skill: how the AI should use the tools
 
-[`skills/claude-connector/SKILL.md`](skills/claude-connector/SKILL.md) teaches the AI when to use the browser tools and how to use them well: the snapshot-and-ref loop, picking Edge or Chrome, asking before payments or messages, and fixing connection errors. Copy the `skills/claude-connector` folder into `~/.claude/skills/` for Claude Code, or into your agent's skills folder if it supports `SKILL.md` skills.
+[`skills/claude-connector/SKILL.md`](skills/claude-connector/SKILL.md) teaches the AI to use the browser tools well: the snapshot-and-ref loop, batching, waiting on conditions, debugging with the console and network, picking Edge or Chrome, asking before payments or messages, and fixing connection errors. It ships with the server, so every AI app can get it:
+
+- **Automatically:** the server's MCP instructions give the key rules and point the AI to the full guide, which it can read as the MCP resource `claude-connector://skill` or the `browser_guide` prompt.
+- **As a Claude Code skill:** `npx claude-edge-connector --install-skill` saves it to `~/.claude/skills/claude-connector/`. Pass a folder to save it for another agent that reads `SKILL.md` skills: `npx claude-edge-connector --install-skill path/to/skills/claude-connector`.
+- **Anywhere else:** `npx claude-edge-connector --print-skill` prints it, to paste into your AI app's custom instructions or rules. In the Claude app you can add it as a skill from the same file.
 
 ### Google Chrome (and other Chromium browsers)
 

@@ -94,9 +94,13 @@ npx claude-edge-connector --check --browser chrome
 
 It should print `OK: connected to …`. The extension popup also shows a green **Connected** dot and the name of your AI app.
 
-### 4. Optional: add the skill
+### 4. The skill: how the AI should use the tools
 
-[`skills/claude-connector/SKILL.md`](https://github.com/Shivendra-99/claude-edge-connector/blob/main/skills/claude-connector/SKILL.md) teaches any AI app how to use these tools well: the snapshot-and-ref loop, batching, smart waits, debugging with console and network, and when to ask you first. Add it to Claude as a skill, or paste it into your AI app's instructions.
+The package includes a guide (`SKILL.md`) that teaches the AI the snapshot-and-ref loop, batching, smart waits, debugging with console and network, and when to ask you first.
+
+- **Automatic:** the server's MCP instructions point the AI to it, as the resource `claude-connector://skill` and the prompt `browser_guide`.
+- **Claude Code skill:** `npx claude-edge-connector --install-skill` saves it to `~/.claude/skills/claude-connector/`. Add a folder path to save it somewhere else.
+- **Any other AI app:** `npx claude-edge-connector --print-skill` prints it, to paste into custom instructions or rules.
 
 ## Using it
 
@@ -120,6 +124,8 @@ It should print `OK: connected to …`. The extension popup also shows a green *
 | --- | --- | --- |
 | `--browser edge\|chrome` | `edge` | Which browser's extension to connect to. |
 | `--check` | | Check the extension is connected, then exit. |
+| `--install-skill [dir]` | `~/.claude/skills/claude-connector` | Save the skill file, then exit. |
+| `--print-skill` | | Print the skill, then exit. |
 | `--port <n>` or `EDGE_CONNECTOR_PORT` | `18765` (Edge), `18766` (Chrome) | Port the extension connects to. Change it in the extension's settings too. |
 | `EDGE_CONNECTOR_EXTENSION_IDS` | *(any)* | Comma-separated extension ids allowed to connect, e.g. `ljllimlbebgjmknelmbfddoejjbblkii` for the Edge Add-ons build. |
 | `EDGE_CONNECTOR_CONNECT_WAIT_MS` | `15000` | How long a tool call waits for the extension to (re)connect. |

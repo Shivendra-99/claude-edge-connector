@@ -6,3 +6,6 @@ dist/
 # Extension signing key and packed builds from "Pack extension": never commit the key
 *.pem
 *.crx
+
+# Copied from skills/ when the npm package is built
+server/skill/
